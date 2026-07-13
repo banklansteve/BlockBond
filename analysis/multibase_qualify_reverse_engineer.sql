@@ -165,3 +165,47 @@ FROM `project.dataset.MultiBase` AS m
 LEFT JOIN covers_quote_grain AS c
   ON m.PolicyNo = c.policyno
  AND m.QuoteNo = c.quoteno;
+
+-- ---------------------------------------------------------------------------
+-- Single Cover column (preferred if you only want one field):
+-- Example output: combined|comprehensive  or  contents|tpo
+-- ---------------------------------------------------------------------------
+WITH all_covers AS (
+  SELECT policyno, quoteno, LOWER(cover) AS cover
+  FROM (
+    SELECT policyno, quoteno, riskno, cover
+    FROM `project.dataset.VehicleCoverables`
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY policyno, quoteno, riskno
+      ORDER BY CAST(sliceno AS INT64) DESC
+    ) = 1
+  )
+
+  UNION ALL
+
+  SELECT policyno, quoteno, LOWER(cover) AS cover
+  FROM (
+    SELECT policyno, quoteno, riskno, cover
+    FROM `project.dataset.HomeCoverables`
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY policyno, quoteno, riskno
+      ORDER BY CAST(sliceno AS INT64) DESC
+    ) = 1
+  )
+),
+covers_quote_grain AS (
+  SELECT
+    policyno,
+    quoteno,
+    STRING_AGG(DISTINCT cover, '|' ORDER BY cover) AS Cover
+  FROM all_covers
+  WHERE cover IS NOT NULL
+  GROUP BY policyno, quoteno
+)
+SELECT
+  m.*,
+  c.Cover
+FROM `project.dataset.MultiBase` AS m
+LEFT JOIN covers_quote_grain AS c
+  ON m.PolicyNo = c.policyno
+ AND m.QuoteNo = c.quoteno;
