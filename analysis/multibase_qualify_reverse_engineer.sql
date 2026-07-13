@@ -94,3 +94,74 @@ FROM quote_row
 --   PARTITION BY policyno, quoteno
 --   ORDER BY CAST(risknoint AS INT64) ASC
 -- ) = 1
+
+-- ---------------------------------------------------------------------------
+-- Joining Cover from HomeCoverables + VehicleCoverables without exploding
+-- Multibase grain must stay: PolicyNo x QuoteNo
+-- ---------------------------------------------------------------------------
+-- Do NOT: UNION ALL coverables then JOIN to multibase at risk grain.
+-- Do: QUALIFY each source to current slice, aggregate to quote grain, then join.
+-- Prefer HomeCover / VehicleCover (or arrays) over ContentAndTPO-style strings.
+
+WITH vehicle_covers_safe AS (
+  SELECT
+    policyno,
+    quoteno,
+    STRING_AGG(DISTINCT cover, '|' ORDER BY cover) AS VehicleCover
+  FROM (
+    SELECT policyno, quoteno, riskno, cover
+    FROM `project.dataset.VehicleCoverables`
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY policyno, quoteno, riskno
+      ORDER BY CAST(sliceno AS INT64) DESC
+    ) = 1
+  )
+  GROUP BY policyno, quoteno
+),
+home_covers_safe AS (
+  SELECT
+    policyno,
+    quoteno,
+    STRING_AGG(DISTINCT cover, '|' ORDER BY cover) AS HomeCover
+  FROM (
+    SELECT policyno, quoteno, riskno, cover
+    FROM `project.dataset.HomeCoverables`
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY policyno, quoteno, riskno
+      ORDER BY CAST(sliceno AS INT64) DESC
+    ) = 1
+  )
+  GROUP BY policyno, quoteno
+),
+covers_quote_grain AS (
+  SELECT
+    COALESCE(v.policyno, h.policyno) AS policyno,
+    COALESCE(v.quoteno, h.quoteno) AS quoteno,
+    h.HomeCover,
+    v.VehicleCover,
+    -- Optional display-only summary; keep product columns as source of truth
+    NULLIF(
+      ARRAY_TO_STRING(
+        ARRAY(
+          SELECT part
+          FROM UNNEST([h.HomeCover, v.VehicleCover]) AS part
+          WHERE part IS NOT NULL
+          ORDER BY part
+        ),
+        'And'
+      ),
+      ''
+    ) AS CoverSummary
+  FROM vehicle_covers_safe AS v
+  FULL OUTER JOIN home_covers_safe AS h
+    USING (policyno, quoteno)
+)
+SELECT
+  m.*,
+  c.HomeCover,
+  c.VehicleCover,
+  c.CoverSummary
+FROM `project.dataset.MultiBase` AS m
+LEFT JOIN covers_quote_grain AS c
+  ON m.PolicyNo = c.policyno
+ AND m.QuoteNo = c.quoteno;
