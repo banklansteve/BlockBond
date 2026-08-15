@@ -1,117 +1,164 @@
 # Agent Assist and Checklist reporting (BigQuery)
 
-One row per **agent per day**, combining Genesys conversation performance with Agent Assist (knowledge articles) and Checklist activity. Looker sits on this mart plus two unnest views for article-level and checklist-type analysis.
+Reporting backend for Genesys **Agent Assist (knowledge)** and **Checklists**, rolled up to **one row per agent per day** and shaped for Looker so adoption, engagement, content usage and the AHT / hold / ACW impact can all be reported from the same mart.
 
-## What to run
+## Files, in run order
 
-| Order | File | Object |
+| Order | File | Object | Notes |
+| --- | --- | --- | --- |
+| 1 | `bigquery/01_vw_agent_assist_article_events.sql` | `vw_agent_assist_article_events` | Contract for knowledge events. Ships as an empty stub. |
+| 2 | `bigquery/02_vw_conversation_attributes.sql` | `vw_conversation_attributes` | Contract for queue / call type / journey / outcome. Ships as an empty stub. |
+| 3 | `bigquery/03_build_agent_assist_checklist_report.sql` | `int_agent_ai_contact`, `rpt_agent_assist_checklist_agent_day` | The build. One script, temp table per stage. |
+| 4 | `bigquery/04_vw_agent_assist_articles_unnest.sql` | `vw_agent_assist_articles_unnest` | Article / utterance grain for Looker. |
+| 5 | `bigquery/05_vw_checklists_unnest.sql` | `vw_checklists_unnest` | Checklist type grain for Looker. |
+| 6 | `bigquery/06_qa_checks.sql` | assertions + summary | Run after every build; fails the job on a broken mart. |
+|  | `tests/run_bigquery_tests.py` | local test run | Executes the shipped SQL against a BigQuery emulator. |
+
+Replace these placeholders before the first run:
+
+- `your_project.your_genesys_dataset` - the Genesys warehouse tables
+- `your_project.your_reporting_dataset` - outputs and contract views
+- `your_project.your_staff_dataset` - the staff / hierarchy table
+
+## Reporting window
+
+Declared at the top of the build script, so a period change is a two line edit:
+
+```sql
+SET end_date   = DATE_SUB(report_today, INTERVAL 1 DAY);                        -- yesterday
+SET start_date = DATE_TRUNC(DATE_SUB(report_today, INTERVAL 3 MONTH), MONTH);   -- 1st of the month, 3 months back
+```
+
+Run on 15 Aug 2026 that gives **2026-05-01 to 2026-08-14**. For a fixed period or a backfill, uncomment the two example `SET` lines and set the dates. `reporting_timezone` defaults to `Europe/London`, so days match the UK working day rather than UTC.
+
+The script uses `CREATE OR REPLACE TABLE`, so each run republishes the whole window. To keep history longer than the window, either widen `start_date` to the AI go-live date or convert Block 8 to a `MERGE` on `date` + `user_id` and keep the rolling window as the incremental slice.
+
+## How the build is organised
+
+One script, one temp table per stage, so each stage is materialised once and reused instead of being re-evaluated inside a long CTE chain. CTEs are still used inside a block where the steps are part of the same piece of logic.
+
+| Block | Temp table | What it does |
 | --- | --- | --- |
-| 1 | `bigquery/01_vw_agent_assist_article_events.sql` | Knowledge event view (stub until the article fact is mapped) |
-| 2 | `bigquery/02_rpt_agent_assist_checklist_agent_day.sql` | Partitioned agent-day mart |
-| 3 | `bigquery/03_vw_agent_assist_articles_unnest.sql` | Article / utterance grain for Looker |
-| 4 | `bigquery/04_vw_checklists_unnest.sql` | Checklist-type grain for Looker |
+| 0 | - | Declares the window variables |
+| 1 | `dim_checklist` | Latest version per checklist, plus configured item counts |
+| 2 | `dim_staff` | One row per Genesys user: name, team, department, site |
+| 3 | `agent_contact` | Collapses the sessional segment fact to one agent session per contact |
+| 3b | `contact_date` | Contact date lookup, so AI activity lands on the contact's day |
+| 4 / 4b | `knowledge_event`, `knowledge_by_contact` | Articles presented / clicked, per event and per contact |
+| 5 / 5b | `checklist_instance`, `checklist_by_contact` | Launches, ticks, completion status |
+| 6 | - | Writes `int_agent_ai_contact` (contact grain) |
+| 7 | `agent_day_spine`, `knowledge_by_agent_day`, `checklist_by_agent_day`, `contact_by_agent_day` | Agent-day roll-ups and nested arrays |
+| 8 | - | Writes `rpt_agent_assist_checklist_agent_day` (agent-day grain) |
 
-Replace `your_project.your_genesys_dataset`, `your_project.your_reporting_dataset`, and `your_project.your_staff_dataset` before first run.
+Efficiency choices: the segment scan is pruned on `conversation_start` (the partition column) as well as filtered on the reporting date; the versioned dimensions are reduced with `QUALIFY` before any join, so nothing fans out; each fact is aggregated to contact grain before it meets another fact; and the two published tables are partitioned by `date` and clustered on the columns Looker filters on.
 
-Set `params.start_date` in the mart to the AI go-live date for the initial backfill. The default 30-day window is only for a cheap test run. A scheduled `CREATE OR REPLACE` with a 30-day window **drops older history**, so production should either:
+## Grain rules
 
-- backfill from go-live and then MERGE the last 2–3 days each night (late-arriving Genesys facts), or
-- persist the full history table and let Looker filter `date`.
+**Contacts.** `CONVERSATIONS_SEGMENT_FACT` is sessional: one conversation appears several times for the same agent (hold, consult, transfer back). Genesys stamps the session-level timers on every segment of a session, so the build groups segments by their timer set per agent and conversation. Segments of one session collapse to a single row; a genuinely separate session for the same agent and customer keeps its own timers and is added. `MAX()` would silently drop the second session and `SUM()` over raw segments would multiply one session by its segment count. `contacts_handled` counts distinct conversations, `agent_sessions` counts sessions.
 
-## Grain and join keys
+Transfers keep one row per agent per conversation, which is the requested unique agent session per contact. `contacts_transferred_or_conferenced` flags contacts that involved more than one agent.
 
-| Source | Grain used |
-| --- | --- |
-| `CONVERSATIONS_SEGMENT_FACT` | Collapsed to **one agent session per customer**: `user_id` + `conversation_id`. Filter `purpose = 'agent'`. |
-| Handle / talk / hold / ACW | `MAX()` across segments for that pair. Session timers are repeated on each segment; summing would inflate AHT. |
-| Reporting date | `DATE(segment_start, 'Europe/London')` |
-| Checklists launched | `AGENT_CHECKLIST_TRIGGER_FACT` (stand-in for `AGENT_CHECKLIST_FACT`, which was not in the extracts) |
-| Checklist items | `AGENT_CHECKLIST_ITEM_FACT`, ticked if **agent or model** = `Ticked` |
-| Checklist names | Latest row per `checklist_id` from `AGENT_CHECKLISTS` |
-| Staff | `STAFF` on `user_id` → name, team, department, site, business_area |
-
-Transfers: the same `conversation_id` can have several agents. Each agent still gets their own contact row for that conversation, which is the intended “unique agent session per contact”.
-
-## Staff table contract
-
-Adjust column names in `dim_staff` if they differ.
-
-| Column | Use |
-| --- | --- |
-| `user_id` | Genesys user id (join key) |
-| `agent_name` | Agent Name |
-| `team` | Team (falls back to `team_id` from the segment fact) |
-| `department` | Department |
-| `site` | Site |
-| `business_area` | Optional extra breakdown |
-
-## Agent Assist knowledge gap
-
-The segment extract has `AGENT_ASSISTANT_ID` populated but `KNOWLEDGE_BASEIDS` empty, and there is no article name / click / utterance table in the files provided.
-
-Until `01_vw_agent_assist_article_events.sql` is pointed at the real knowledge event fact:
-
-- `agent_assist_used` will be **No** unless `KNOWLEDGE_BASEIDS` starts landing
-- `articles_presented`, `articles_clicked`, article name, and utterance will be 0 / empty
-- `contacts_with_assistant_assigned` still shows how many contacts had an assistant configured
-
-Map the view to whatever table holds presented vs clicked events. Suggested `event_type` mapping is in that file.
-
-**Used (Yes/No)** on the mart means the agent had at least one article presented or clicked that day. Contact-level split columns still allow AHT/hold comparison on mixed days.
-
-## Checklist completion
+**Checklist instances.** One checklist per agent per contact. Trigger rows give launches, item rows give completion, joined with `FULL OUTER JOIN` so a checklist still counts when only one side landed. Re-triggers are collapsed into the instance and counted separately as `checklist_trigger_events`, so a re-fire never inflates completion rates.
 
 | Status | Rule |
 | --- | --- |
-| Fully completed | Every presented item ticked (agent or model) |
-| Partially completed | At least one item ticked, but not all |
-| Abandoned | Launched or present with zero items ticked (includes trigger with no item activity) |
+| `fully_completed` | Every logged item ticked |
+| `partially_completed` | At least one logged item ticked, but not all |
+| `abandoned` | Launched (or present) with nothing ticked |
 
-Launch rate in Looker: `SUM(contacts_with_checklist) / SUM(contacts_handled)`.
+An item counts as ticked when **the agent or the model** marked it `Ticked`. The extracts contain items the model ticked while the agent column stayed `Unticked`, so counting the agent column alone understates completion. Both are kept separately (`items_ticked_by_agent`, `items_ticked_by_model`).
 
-## Looker explore
+`AGENT_CHECKLIST_ITEM_FACT` only logs the items that were evaluated during the conversation, not the whole checklist, so completion is measured against logged items. `checklist_items_configured` is carried through if you prefer the stricter "against every configured item" basis; `vw_checklists_unnest` exposes both.
 
-**Primary explore:** `rpt_agent_assist_checklist_agent_day`
+## Source tables and known gaps
 
-Filters: `date`, `department`, `team`, `agent_name`, `site`, `business_area`, `ai_capability`, `agent_assist_used`, `checklists_used`. Queue / journey / call type are not on the segment extract; add them to `agent_contacts` when those attributes are available.
+| Source | Used for | State |
+| --- | --- | --- |
+| `CONVERSATIONS_SEGMENT_FACT` | contacts, talk / hold / ACW / handle, assistant id | available |
+| `AGENT_CHECKLIST_TRIGGER_FACT` | checklist launches | available |
+| `AGENT_CHECKLIST_ITEM_FACT` | ticks, completion, time spent | available |
+| `AGENT_CHECKLISTS` / `AGENT_CHECKLIST_ITEMS` | checklist and item names, configured counts | available |
+| `STAFF` | agent name, team, department, site | expected, column names may need aligning in Block 2 |
+| `AGENT_CHECKLIST_FACT` | checklist presented | **not available** - the trigger fact stands in |
+| Agent Assist knowledge events | article name, click, utterance | **not available** - map `vw_agent_assist_article_events` |
+| Queue / call type / journey / outcome | filters and outcome measures | **not available** - map `vw_conversation_attributes` |
 
-### Measures (always SUM, then divide)
+Until the knowledge feed is mapped, `agent_assist_used` reports `No` and article measures are zero, except where `KNOWLEDGE_BASEIDS` on the segment fact is populated - that is used as a fallback "presented" signal and is skipped for any contact already covered by mapped events, so the two can never double count. `AGENT_ASSISTANT_ID` is populated today and is reported separately as `contacts_with_assistant_configured` (an assistant was attached, which is not the same as an article being used).
 
-Do not average `aht_seconds` across agents. That is an unweighted average of averages.
+## Acceptance criteria mapping
 
-| Business metric | Looker |
+Everything below is additive at agent-day grain. In Looker, sum the numerator and the denominator, then divide.
+
+### Agent Assist
+
+| Requirement | How |
 | --- | --- |
-| Contacts handled | `SUM(contacts_handled)` |
-| Agent Assist interactions (presented) | `SUM(articles_presented)` |
+| Number of Agent Assist interactions | `SUM(contacts_with_agent_assist)` |
+| Suggestions generated | `SUM(articles_presented)` |
 | Suggestions accepted / used | `SUM(articles_clicked)` |
-| Agent Assist adoption (contacts) | `SUM(contacts_with_agent_assist) / SUM(contacts_handled)` |
-| Agent Assist adoption (agent-days) | `COUNT(CASE WHEN agent_assist_used = 'Yes' THEN user_id END) / COUNT(user_id)` |
-| Distinct agents using Agent Assist | `COUNT DISTINCT user_id WHERE agent_assist_used = 'Yes'` |
-| Checklist launch rate | `SUM(contacts_with_checklist) / SUM(contacts_handled)` |
-| Checklist completion rate | `SUM(checklists_fully_completed) / SUM(checklists_launched)` |
-| Checklist abandonment rate | `SUM(checklists_abandoned) / SUM(checklists_launched)` |
+| Adoption rate (contacts) | `SUM(contacts_with_agent_assist) / SUM(contacts_handled)` |
+| Adoption rate (agents) | `COUNT(DISTINCT user_id WHERE agent_assist_used = 'Yes') / COUNT(DISTINCT user_id)` |
+| Usage by agent / team / department / site | group by `agent_name`, `team`, `department`, `site` |
+| Usage trend over time | group by `date` |
+| Articles per call | `SUM(articles_presented) / SUM(contacts_handled)` |
+| Number of articles clicked | `SUM(articles_clicked)` |
+| Article name | `vw_agent_assist_articles_unnest.article_name` |
+| Phrase / utterance that called the article | `vw_agent_assist_articles_unnest.utterance_phrases` |
+| Most / least used articles | `vw_agent_assist_articles_unnest`, order by `SUM(articles_presented)` or `SUM(articles_clicked)` |
+
+### Checklists
+
+| Requirement | How |
+| --- | --- |
+| Total number of checklists | `SUM(checklists_launched)` |
+| Launch rate | `SUM(contacts_with_checklist) / SUM(contacts_handled)` |
+| Completion rate | `SUM(checklists_fully_completed) / SUM(checklists_launched)` |
+| Abandonment rate | `SUM(checklists_abandoned) / SUM(checklists_launched)` |
+| Fully completed | `SUM(checklists_fully_completed)` |
+| Partially completed | `SUM(checklists_partially_completed)` |
+| Completion by checklist type | `vw_checklists_unnest`, group by `checklist_name` |
+| Name of checklist | `vw_checklists_unnest.checklist_name`, or nested `checklists` on the mart |
+| Usage by agent / team | group by `agent_name` / `team` |
+| Time spent on checklist | `SUM(checklist_time_spent_seconds)` |
+
+### Operational performance
+
+| Requirement | How |
+| --- | --- |
 | AHT | `SUM(handle_time_seconds) / SUM(contacts_handled)` |
-| AHT with Agent Assist | `SUM(handle_time_with_agent_assist_seconds) / SUM(contacts_with_agent_assist)` |
-| AHT without Agent Assist | `SUM(handle_time_without_agent_assist_seconds) / SUM(contacts_without_agent_assist)` |
-| Hold with vs without | Same pattern on `hold_time_*` |
-| ACW with vs without | Same pattern on `acw_time_*` |
-| Hold-time saving | AHT/hold without minus with (same date / team filters) |
+| AHT comparison | `SUM(handle_time_with_agent_assist_seconds) / SUM(contacts_with_agent_assist)` against the `without` pair |
+| Hold time comparison | same pattern on `hold_time_with_/without_*` |
+| After call work comparison | same pattern on `acw_time_with_/without_*` |
+| Talk time | `SUM(talk_time_seconds)` |
+| Hold time saving | hold without minus hold with, on the same filters |
+| Productivity | `SUM(contacts_handled) * 3600 / SUM(handle_time_seconds)` contacts per handled hour |
+| Customer outcome | `SUM(contacts_resolved) / SUM(contacts_handled)`, plus `contacts_transferred_or_conferenced`. Resolution needs `vw_conversation_attributes` mapped. |
 
-Times are **seconds**. Convert in Looker (`/ 60.0`) if the report should show minutes.
+Because the with / without split is calculated per contact and then summed, an agent who used the tools on some calls and not others is still counted correctly on both sides. The splits reconcile exactly to the totals, which QA check 6 asserts.
 
-### Article and checklist type explores
+### Filters and breakdowns
 
-- Most / least used articles, utterance that called the article: `vw_agent_assist_articles_unnest`
-- Completion by checklist type: `vw_checklists_unnest`
+| Filter | Where |
+| --- | --- |
+| Date range, department, team, agent, site, business area | mart columns |
+| Checklist type | `vw_checklists_unnest.checklist_name` |
+| Queue, call type / journey | nested `queues` / `call_types` / `journeys` on the mart for display; filter on `int_agent_ai_contact` for a true per-queue cut |
+| Agent Assist used yes / no | `agent_assist_used`, `checklists_used`, `any_ai_used`, `ai_capability` |
 
-Example tiles:
+A queue or journey filter cannot be applied at agent-day grain without splitting the row, which is why `int_agent_ai_contact` exists: same measures, contact grain, one row per agent per conversation. Use it for queue-level or call-type-level explores and keep the mart for everything else.
 
-- Team X had 5,215 Agent Assist articles presented → `SUM(articles_presented)` filtered to that team
-- Team X used Agent Assist articles 250 times → `SUM(articles_clicked)`
-- Checklist XYZ fully completed 110 times → `SUM(checklists_fully_completed)` on the unnest view, filtered to that name
-- Checklist XYZ partially completed 357 times → `SUM(checklists_partially_completed)`
+## Looker guidance
 
-Nested columns `agent_assist_articles` and `checklists` on the mart are also available if you prefer to UNNEST in Looker rather than use the views. Pipe-delimited `agent_assist_article_names` / `checklist_names` are there for table downloads.
+Times are **seconds**; divide by 60 in Looker if the report shows minutes.
+
+Define AHT, hold, ACW, adoption and completion as **ratios of two sums**, never as `AVG` of the per-row rate columns (`aht_seconds`, `checklist_completion_rate` and friends). Those columns are correct for a single agent-day and become an unweighted average of averages the moment they are aggregated.
+
+Example tiles from the brief:
+
+- Team X had 5,215 Agent Assist articles presented - `SUM(articles_presented)`, filtered to the team
+- Team X used Agent Assist articles 250 times - `SUM(articles_clicked)`
+- Checklist XYZ fully completed 110 times - `SUM(checklists_fully_completed)` on `vw_checklists_unnest`, filtered to the name
+- Checklist XYZ partially completed 357 times - `SUM(checklists_partially_completed)`
 
 ## Required output fields
 
@@ -125,10 +172,35 @@ Nested columns `agent_assist_articles` and `checklists` on the mart are also ava
 | AI (Knowledge / Checklists) | `ai_capability` |
 | Number of articles | `articles_presented` |
 | Number clicked on | `articles_clicked` |
-| Article name | nested `agent_assist_articles.article_name` (or unnest view) |
+| Article name | nested `agent_assist_articles.article_name` |
 | Phrase / utterance | nested `agent_assist_articles.utterances` |
-| Total checklists | `checklists_launched` |
-| Fully completed | `checklists_fully_completed` |
-| Partially completed | `checklists_partially_completed` |
+| Total number of checklists | `checklists_launched` |
+| Checklists fully completed | `checklists_fully_completed` |
+| Checklists partially completed | `checklists_partially_completed` |
 | Name of checklist | nested `checklists.checklist_name` |
-| Talk / Hold / ACW / AHT | `talk_time_seconds`, `hold_time_seconds`, `acw_time_seconds`, `handle_time_seconds` / `aht_seconds` |
+| Talk Time | `talk_time_seconds` |
+| Hold Time | `hold_time_seconds` |
+| ACW | `acw_time_seconds` |
+| AHT | `handle_time_seconds`, `aht_seconds` |
+
+## QA and testing
+
+`bigquery/06_qa_checks.sql` runs 13 `ASSERT` checks after each build: agent-day and contact grain uniqueness, no NULL keys, rows inside the declared window, no negative durations, talk + hold + ACW within handle time, with / without splits reconciling to totals, completion statuses summing to launches, nested arrays agreeing with the flat columns, clicks not exceeding presentations, flags agreeing with counts, and mart-to-contact-table reconciliation. A failed assertion fails the job, so a scheduled run stops instead of publishing a broken mart. The trailing `SELECT` is a run summary; watch `agent_days_without_conversation_data` (AI activity whose segments have not landed) and `unmapped_staff_days` (staff table gaps).
+
+`tests/run_bigquery_tests.py` runs the shipped SQL locally against the [goccy BigQuery emulator](https://github.com/goccy/bigquery-emulator), which uses the real ZetaSQL parser:
+
+```bash
+go install github.com/goccy/bigquery-emulator/cmd/bigquery-emulator@latest
+
+# built-in synthetic fixtures covering the edge cases
+python3 analytics/tests/run_bigquery_tests.py
+
+# the real Genesys extracts
+python3 analytics/tests/run_bigquery_tests.py --csv-dir /path/to/csv/extracts
+```
+
+Each run executes two passes - contract views unmapped (today's production state) and mapped (after the feeds land) - and checks the output three ways: the production QA assertions, the declared window resolving to the expected dates, and a comparison of **every agent-day row** against a reference implementation written independently in Python, so a mistake in the SQL cannot be confirmed by the SQL itself.
+
+Last run: 85/85 checks passed on the real extracts, and on synthetic fixtures covering repeated segment timers, an agent handling the same customer twice, transfers, blank timers, checklists fully / partially / not completed, model-only ticks, a checklist missing from the dimension, superseded checklist versions, an agent with no AI activity, and AI activity for an agent-day with no conversation rows.
+
+The emulator is slower and more memory hungry than BigQuery, so `--csv-dir` runs are subsampled to whole conversations (`--limit-segments`, default 2500; `0` loads everything).

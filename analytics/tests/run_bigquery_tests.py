@@ -34,7 +34,6 @@ import csv
 import datetime as dt
 import json
 import os
-import random
 import shutil
 import subprocess
 import sys
@@ -370,7 +369,6 @@ def build_synthetic_fixtures(anchor: dt.date) -> dict[str, list[dict]]:
       * a checklist id missing from the checklist dimension
       * two versions of the same checklist in the dimension
     """
-    rng = random.Random(20260815)
     day = dt.datetime.combine(anchor, dt.time(9, 0))
     segments: list[dict] = []
     trigger_fact: list[dict] = []
@@ -510,7 +508,6 @@ def build_synthetic_fixtures(anchor: dt.date) -> dict[str, list[dict]]:
         {"CHECKLIST_ID": "cl-claims", "CHECKLIST_ITEM_ID": "i9", "ITEM_NAME": "Item i9", "IMPORTANT": "true", "LAST_MODIFIED": _ts(day)},
     ]
 
-    del rng  # fixtures are fully deterministic
     return {
         "segments": segments,
         "checklists": checklists,
@@ -1006,9 +1003,6 @@ def run_pass(emulator: Emulator, fixtures: dict, results: Results, mapped: bool)
     end = dt.date.fromisoformat(window["e"])
     print(f"  reporting window from the script: {start} .. {end}")
     today = dt.date.today()
-    expected_start = (today.replace(day=1) - dt.timedelta(days=1)).replace(day=1)
-    expected_start = (expected_start.replace(day=1) - dt.timedelta(days=1)).replace(day=1)
-    expected_start = (expected_start.replace(day=1) - dt.timedelta(days=1)).replace(day=1) if False else expected_start
     month = today.month - 3
     year = today.year + (month - 1) // 12
     month = (month - 1) % 12 + 1
