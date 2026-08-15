@@ -39,12 +39,24 @@
 --   Re-triggers of the same checklist are counted separately as trigger events
 --   so a re-fire never inflates completion rates.
 --
--- BEFORE RUNNING
---   Replace  your_project.your_genesys_dataset    (Genesys warehouse tables)
---            your_project.your_reporting_dataset  (outputs + contract views)
---            your_project.your_staff_dataset      (staff / hierarchy table)
---   Run 01_vw_agent_assist_article_events.sql and 02_vw_conversation_attributes.sql first.
---   All durations are seconds.
+-- SOURCE TABLES (exact names from the warehouse extracts)
+--   CONVERSATIONS_SEGMENT_FACT     agent participation, talk / hold / ACW / AHT
+--   AGENT_CHECKLISTS               checklist names (versioned)
+--   AGENT_CHECKLIST_ITEMS          configured items per checklist (versioned)
+--   AGENT_CHECKLIST_ITEM_FACT      items ticked / unticked during a contact
+--   AGENT_CHECKLIST_TRIGGER_FACT   when and why a checklist was launched
+--   AGENT_CHECKLIST_FACT           listed in the original brief; no extract was
+--                                  supplied, so launches come from the trigger
+--                                  fact, whose columns we do have
+--   customer_data.staff_list       one row per agent per month
+--
+-- The Genesys tables are referenced by those names. Set the scheduled query's
+-- default dataset to the warehouse dataset that holds them. Staff is fully
+-- qualified because it lives in customer_data. The reporting dataset is still
+-- a placeholder because one does not exist yet.
+--
+--   Replace  your_project.your_reporting_dataset  (outputs + contract views)
+--   Run 01 and 02 first. All durations are seconds.
 -- #############################################################################
 
 
@@ -93,72 +105,84 @@ SET window_end_ts   = TIMESTAMP(DATE_ADD(end_date, INTERVAL 2 DAY), reporting_ti
 -- =============================================================================
 CREATE TEMP TABLE dim_checklist AS
 WITH latest_checklist AS (
-  -- Latest version of each checklist
+  -- Latest version of each checklist. AGENT_CHECKLISTS is SCD-style: the same
+  -- CHECKLIST_ID appears with several CHECKLIST_NAME / LAST_MODIFIED values.
   SELECT
-    checklist_id,
-    checklist_name,
-    language
-  FROM `your_project.your_genesys_dataset.AGENT_CHECKLISTS`
+    CHECKLIST_ID,
+    CHECKLIST_NAME,
+    LANGUAGE
+  FROM `AGENT_CHECKLISTS`
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY checklist_id
-    ORDER BY last_modified DESC, date_modified DESC
+    PARTITION BY CHECKLIST_ID
+    ORDER BY LAST_MODIFIED DESC, DATE_MODIFIED DESC
   ) = 1
 ),
 
 latest_item AS (
-  -- Latest version of each checklist item
+  -- Latest version of each configured item on AGENT_CHECKLIST_ITEMS
   SELECT
-    checklist_id,
-    checklist_item_id,
-    LOWER(CAST(important AS STRING)) IN ('true', '1', 'yes') AS is_important
-  FROM `your_project.your_genesys_dataset.AGENT_CHECKLIST_ITEMS`
+    CHECKLIST_ID,
+    CHECKLIST_ITEM_ID,
+    LOWER(CAST(IMPORTANT AS STRING)) IN ('true', '1', 'yes') AS is_important
+  FROM `AGENT_CHECKLIST_ITEMS`
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY checklist_id, checklist_item_id
-    ORDER BY last_modified DESC
+    PARTITION BY CHECKLIST_ID, CHECKLIST_ITEM_ID
+    ORDER BY LAST_MODIFIED DESC
   ) = 1
 ),
 
 configured_items AS (
   SELECT
-    checklist_id,
+    CHECKLIST_ID,
     COUNT(*) AS items_configured,
     COUNTIF(is_important) AS important_items_configured
   FROM latest_item
-  GROUP BY checklist_id
+  GROUP BY CHECKLIST_ID
 )
 
 SELECT
-  c.checklist_id,
-  COALESCE(c.checklist_name, CONCAT('(unnamed checklist ', c.checklist_id, ')')) AS checklist_name,
-  c.language,
+  c.CHECKLIST_ID AS checklist_id,
+  COALESCE(c.CHECKLIST_NAME, CONCAT('(unnamed checklist ', c.CHECKLIST_ID, ')')) AS checklist_name,
+  c.LANGUAGE AS language,
   COALESCE(i.items_configured, 0) AS items_configured,
   COALESCE(i.important_items_configured, 0) AS important_items_configured
 FROM latest_checklist AS c
 LEFT JOIN configured_items AS i
-  ON i.checklist_id = c.checklist_id;
+  ON i.CHECKLIST_ID = c.CHECKLIST_ID;
 
 
 -- =============================================================================
--- BLOCK 2 - Staff dimension
+-- BLOCK 2 - Staff dimension  (customer_data.staff_list)
 --
--- Supplies agent name, team, department and site. One row per Genesys user id;
--- QUALIFY guards against a staff table that keeps history or holds duplicates.
--- Rename the columns here if the local staff table differs - this is the only
--- place staff column names appear.
+-- staff_list has one row per agent per month, so a year-long scan returns 12
+-- rows per agent. Joining it raw onto contacts would multiply every metric by
+-- 12. This block:
+--   1. Restricts to months that overlap the reporting window
+--   2. Keeps one row per user_id per calendar month
+--   3. Exposes staff_month so Block 8 can join on user_id AND month
+--
+-- Columns used (as supplied): user_id, name, login_id, department, team_id, site.
+-- month_date is the month-key column (DATE, first of the month). If that column
+-- is named month, calendar_month, year_month or snapshot_date, change the
+-- DATE(month_date) expression below - nowhere else.
 -- =============================================================================
 CREATE TEMP TABLE dim_staff AS
 SELECT
   user_id,
-  agent_name,
-  team,
+  name AS agent_name,
+  login_id,
   department,
+  team_id,
   site,
-  business_area
-FROM `your_project.your_staff_dataset.STAFF`
+  DATE_TRUNC(DATE(month_date), MONTH) AS staff_month
+FROM `customer_data.staff_list`
 WHERE user_id IS NOT NULL
+  AND DATE_TRUNC(DATE(month_date), MONTH)
+        BETWEEN DATE_TRUNC(start_date, MONTH)
+            AND DATE_TRUNC(end_date, MONTH)
 QUALIFY ROW_NUMBER() OVER (
-  PARTITION BY user_id
-  ORDER BY agent_name
+  PARTITION BY user_id, DATE_TRUNC(DATE(month_date), MONTH)
+  ORDER BY month_date DESC
 ) = 1;
 
 
@@ -182,33 +206,35 @@ QUALIFY ROW_NUMBER() OVER (
 -- =============================================================================
 CREATE TEMP TABLE agent_contact AS
 WITH agent_segment AS (
+  -- Columns taken from CONVERSATIONS_SEGMENT_FACT exactly as they appear on
+  -- the extract.
   SELECT
-    f.conversation_id,
-    f.user_id,
-    f.team_id,
-    LOWER(f.media_type) AS media_type,
-    DATE(f.segment_start, reporting_timezone) AS reporting_date,
-    f.segment_start,
-    f.segment_end,
-    -- Timers are cast defensively: the extracts deliver blanks as well as NULLs
-    SAFE_CAST(NULLIF(TRIM(CAST(f.handle_time AS STRING)), '') AS INT64) AS handle_time_seconds,
-    SAFE_CAST(NULLIF(TRIM(CAST(f.talk_time   AS STRING)), '') AS INT64) AS talk_time_seconds,
-    SAFE_CAST(NULLIF(TRIM(CAST(f.held_time   AS STRING)), '') AS INT64) AS hold_time_seconds,
-    SAFE_CAST(NULLIF(TRIM(CAST(f.acw_time    AS STRING)), '') AS INT64) AS acw_time_seconds,
-    NULLIF(TRIM(CAST(f.agent_assistant_id AS STRING)), '') AS agent_assistant_id,
-    -- KNOWLEDGE_BASEIDS is a delimited list when populated
+    f.CONVERSATION_ID AS conversation_id,
+    f.USER_ID AS user_id,
+    f.TEAM_ID AS team_id,
+    LOWER(f.MEDIA_TYPE) AS media_type,
+    DATE(f.SEGMENT_START, reporting_timezone) AS reporting_date,
+    f.SEGMENT_START AS segment_start,
+    f.SEGMENT_END AS segment_end,
+    -- Timers arrive as blanks as well as NULLs; treat both as missing
+    SAFE_CAST(NULLIF(TRIM(CAST(f.HANDLE_TIME AS STRING)), '') AS INT64) AS handle_time_seconds,
+    SAFE_CAST(NULLIF(TRIM(CAST(f.TALK_TIME   AS STRING)), '') AS INT64) AS talk_time_seconds,
+    SAFE_CAST(NULLIF(TRIM(CAST(f.HELD_TIME   AS STRING)), '') AS INT64) AS hold_time_seconds,
+    SAFE_CAST(NULLIF(TRIM(CAST(f.ACW_TIME    AS STRING)), '') AS INT64) AS acw_time_seconds,
+    NULLIF(TRIM(CAST(f.AGENT_ASSISTANT_ID AS STRING)), '') AS agent_assistant_id,
+    -- KNOWLEDGE_BASEIDS is a delimited list when populated (empty in the extract)
     ARRAY(
       SELECT TRIM(kb)
-      FROM UNNEST(SPLIT(COALESCE(CAST(f.knowledge_baseids AS STRING), ''), ',')) AS kb
+      FROM UNNEST(SPLIT(COALESCE(CAST(f.KNOWLEDGE_BASEIDS AS STRING), ''), ',')) AS kb
       WHERE TRIM(kb) != ''
     ) AS knowledge_base_ids
-  FROM `your_project.your_genesys_dataset.CONVERSATIONS_SEGMENT_FACT` AS f
-  WHERE f.conversation_start >= window_start_ts
-    AND f.conversation_start <  window_end_ts
-    AND DATE(f.segment_start, reporting_timezone) BETWEEN start_date AND end_date
-    AND LOWER(f.purpose) = 'agent'          -- agent participation only
-    AND f.user_id IS NOT NULL
-    AND f.conversation_id IS NOT NULL
+  FROM `CONVERSATIONS_SEGMENT_FACT` AS f
+  WHERE f.CONVERSATION_START >= window_start_ts
+    AND f.CONVERSATION_START <  window_end_ts
+    AND DATE(f.SEGMENT_START, reporting_timezone) BETWEEN start_date AND end_date
+    AND LOWER(f.PURPOSE) = 'agent'
+    AND f.USER_ID IS NOT NULL
+    AND f.CONVERSATION_ID IS NOT NULL
 ),
 
 agent_session AS (
@@ -414,23 +440,27 @@ GROUP BY
 -- =============================================================================
 CREATE TEMP TABLE checklist_instance AS
 WITH checklist_trigger AS (
+  -- Columns from AGENT_CHECKLIST_TRIGGER_FACT: CONVERSATION_ID, SESSION_ID,
+  -- USER_ID, CHECKLIST_ID, TRIGGER_TYPE, TRIGGER_DATE.
+  -- AGENT_CHECKLIST_FACT (checklist presented) was listed in the brief but was
+  -- not in the extracts, so launches come from the trigger fact.
   SELECT
-    t.conversation_id,
-    t.user_id,
-    t.checklist_id,
-    COALESCE(d.reporting_date, DATE(t.trigger_date, reporting_timezone)) AS reporting_date,
-    t.trigger_type,
-    t.trigger_date,
-    t.session_id
-  FROM `your_project.your_genesys_dataset.AGENT_CHECKLIST_TRIGGER_FACT` AS t
+    t.CONVERSATION_ID AS conversation_id,
+    t.USER_ID AS user_id,
+    t.CHECKLIST_ID AS checklist_id,
+    COALESCE(d.reporting_date, DATE(t.TRIGGER_DATE, reporting_timezone)) AS reporting_date,
+    t.TRIGGER_TYPE AS trigger_type,
+    t.TRIGGER_DATE AS trigger_date,
+    t.SESSION_ID AS session_id
+  FROM `AGENT_CHECKLIST_TRIGGER_FACT` AS t
   LEFT JOIN contact_date AS d
-    ON d.user_id = t.user_id
-    AND d.conversation_id = t.conversation_id
-  WHERE t.trigger_date >= window_start_ts
-    AND t.trigger_date <  window_end_ts
-    AND t.user_id IS NOT NULL
-    AND t.checklist_id IS NOT NULL
-    AND COALESCE(d.reporting_date, DATE(t.trigger_date, reporting_timezone)) BETWEEN start_date AND end_date
+    ON d.user_id = t.USER_ID
+    AND d.conversation_id = t.CONVERSATION_ID
+  WHERE t.TRIGGER_DATE >= window_start_ts
+    AND t.TRIGGER_DATE <  window_end_ts
+    AND t.USER_ID IS NOT NULL
+    AND t.CHECKLIST_ID IS NOT NULL
+    AND COALESCE(d.reporting_date, DATE(t.TRIGGER_DATE, reporting_timezone)) BETWEEN start_date AND end_date
 ),
 
 trigger_by_instance AS (
@@ -452,24 +482,28 @@ trigger_by_instance AS (
 ),
 
 checklist_item AS (
+  -- Columns from AGENT_CHECKLIST_ITEM_FACT: START_DATE_TIME_KEY,
+  -- CONVERSATION_ID, SESSION_ID, USER_ID, CHECKLIST_ID, CHECKLIST_ITEM_ID,
+  -- ITEM_NAME, STATE_FROM_AGENT, STATE_FROM_MODEL, IMPORTANT,
+  -- LAST_MODIFIED_IN_ACW, DATE_LAST_MODIFIED_BY_AGENT.
   SELECT
-    i.conversation_id,
-    i.user_id,
-    i.checklist_id,
-    i.checklist_item_id,
-    i.item_name,
+    i.CONVERSATION_ID AS conversation_id,
+    i.USER_ID AS user_id,
+    i.CHECKLIST_ID AS checklist_id,
+    i.CHECKLIST_ITEM_ID AS checklist_item_id,
+    i.ITEM_NAME AS item_name,
     -- START_DATE_TIME_KEY is a unix timestamp in seconds
-    TIMESTAMP_SECONDS(SAFE_CAST(i.start_date_time_key AS INT64)) AS item_ts,
-    LOWER(CAST(i.important AS STRING)) IN ('true', '1', 'yes') AS is_important,
-    LOWER(CAST(i.last_modified_in_acw AS STRING)) IN ('true', '1', 'yes') AS is_modified_in_acw,
-    SAFE_CAST(i.date_last_modified_by_agent AS TIMESTAMP) AS agent_modified_ts,
-    LOWER(COALESCE(CAST(i.state_from_agent AS STRING), '')) = 'ticked' AS is_ticked_by_agent,
-    LOWER(COALESCE(CAST(i.state_from_model AS STRING), '')) = 'ticked' AS is_ticked_by_model
-  FROM `your_project.your_genesys_dataset.AGENT_CHECKLIST_ITEM_FACT` AS i
-  WHERE TIMESTAMP_SECONDS(SAFE_CAST(i.start_date_time_key AS INT64)) >= window_start_ts
-    AND TIMESTAMP_SECONDS(SAFE_CAST(i.start_date_time_key AS INT64)) <  window_end_ts
-    AND i.user_id IS NOT NULL
-    AND i.checklist_id IS NOT NULL
+    TIMESTAMP_SECONDS(SAFE_CAST(i.START_DATE_TIME_KEY AS INT64)) AS item_ts,
+    LOWER(CAST(i.IMPORTANT AS STRING)) IN ('true', '1', 'yes') AS is_important,
+    LOWER(CAST(i.LAST_MODIFIED_IN_ACW AS STRING)) IN ('true', '1', 'yes') AS is_modified_in_acw,
+    SAFE_CAST(i.DATE_LAST_MODIFIED_BY_AGENT AS TIMESTAMP) AS agent_modified_ts,
+    LOWER(COALESCE(CAST(i.STATE_FROM_AGENT AS STRING), '')) = 'ticked' AS is_ticked_by_agent,
+    LOWER(COALESCE(CAST(i.STATE_FROM_MODEL AS STRING), '')) = 'ticked' AS is_ticked_by_model
+  FROM `AGENT_CHECKLIST_ITEM_FACT` AS i
+  WHERE TIMESTAMP_SECONDS(SAFE_CAST(i.START_DATE_TIME_KEY AS INT64)) >= window_start_ts
+    AND TIMESTAMP_SECONDS(SAFE_CAST(i.START_DATE_TIME_KEY AS INT64)) <  window_end_ts
+    AND i.USER_ID IS NOT NULL
+    AND i.CHECKLIST_ID IS NOT NULL
 ),
 
 item_by_instance AS (
@@ -831,10 +865,10 @@ SELECT
   s.reporting_date AS `date`,
   s.user_id,
   COALESCE(st.agent_name, CONCAT('(unmapped user ', s.user_id, ')')) AS agent_name,
-  COALESCE(st.team, c.team_id) AS team,
+  st.login_id,
+  COALESCE(CAST(st.team_id AS STRING), CAST(c.team_id AS STRING)) AS team,
   st.department,
   st.site,
-  st.business_area,
   c.team_id,
   st.user_id IS NOT NULL AS staff_matched,
 
@@ -984,4 +1018,5 @@ LEFT JOIN checklist_by_agent_day AS cl
   ON  cl.user_id        = s.user_id
   AND cl.reporting_date = s.reporting_date
 LEFT JOIN dim_staff AS st
-  ON st.user_id = s.user_id;
+  ON st.user_id = s.user_id
+  AND st.staff_month = DATE_TRUNC(s.reporting_date, MONTH);

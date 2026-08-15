@@ -50,14 +50,21 @@ SQL_DIR = REPO_ROOT / "analytics" / "bigquery"
 PROJECT = "testproj"
 GENESYS_DS = "genesys"
 REPORTING_DS = "reporting"
-STAFF_DS = "staff"
+STAFF_DS = "customer_data"
 
-# Placeholders in the production SQL -> local emulator equivalents
-REWRITES = {
-    "your_project.your_genesys_dataset": f"{PROJECT}.{GENESYS_DS}",
-    "your_project.your_reporting_dataset": f"{PROJECT}.{REPORTING_DS}",
-    "your_project.your_staff_dataset": f"{PROJECT}.{STAFF_DS}",
-}
+# Production identifiers rewritten only so the same SQL can run in the emulator.
+# Source Genesys tables stay as CONVERSATIONS_SEGMENT_FACT etc in the committed
+# SQL; they are qualified here because the emulator has no default dataset.
+REWRITES = [
+    ("your_project.your_reporting_dataset", f"{PROJECT}.{REPORTING_DS}"),
+    ("customer_data.staff_list", f"{PROJECT}.{STAFF_DS}.staff_list"),
+    ("`CONVERSATIONS_SEGMENT_FACT`", f"`{PROJECT}.{GENESYS_DS}.CONVERSATIONS_SEGMENT_FACT`"),
+    ("`AGENT_CHECKLIST_TRIGGER_FACT`", f"`{PROJECT}.{GENESYS_DS}.AGENT_CHECKLIST_TRIGGER_FACT`"),
+    ("`AGENT_CHECKLIST_ITEM_FACT`", f"`{PROJECT}.{GENESYS_DS}.AGENT_CHECKLIST_ITEM_FACT`"),
+    ("`AGENT_CHECKLIST_ITEMS`", f"`{PROJECT}.{GENESYS_DS}.AGENT_CHECKLIST_ITEMS`"),
+    ("`AGENT_CHECKLISTS`", f"`{PROJECT}.{GENESYS_DS}.AGENT_CHECKLISTS`"),
+    ("`AGENT_ASSIST_ARTICLE_FACT`", f"`{PROJECT}.{GENESYS_DS}.AGENT_ASSIST_ARTICLE_FACT`"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -216,11 +223,12 @@ TRIGGER_FACT_COLUMNS = [
 
 STAFF_COLUMNS = [
     ("user_id", "STRING"),
-    ("agent_name", "STRING"),
-    ("team", "STRING"),
+    ("name", "STRING"),
+    ("login_id", "STRING"),
     ("department", "STRING"),
+    ("team_id", "STRING"),
     ("site", "STRING"),
-    ("business_area", "STRING"),
+    ("month_date", "DATE"),
 ]
 
 ARTICLE_FACT_COLUMNS = [
@@ -518,29 +526,43 @@ def build_synthetic_fixtures(anchor: dt.date) -> dict[str, list[dict]]:
 
 
 def build_staff(fixtures: dict[str, list[dict]]) -> list[dict]:
-    """Staff rows for every user seen, leaving one agent unmapped on purpose."""
+    """Monthly staff_list rows: several months per agent, one agent left unmapped.
+
+    Emitting more than one month per agent is the point - a naive join on
+    user_id alone would multiply every contact by the number of months.
+    """
     users = sorted(
         {row["USER_ID"] for row in fixtures["segments"] if row.get("USER_ID")}
         | {row["USER_ID"] for row in fixtures["trigger_fact"] if row.get("USER_ID")}
         | {row["USER_ID"] for row in fixtures["item_fact"] if row.get("USER_ID")}
     )
-    teams = ["Motor Service", "Home Claims", "Loyalty", "New Business"]
     departments = ["Customer Operations", "Claims Operations"]
     sites = ["Leeds", "Glasgow", "Remote"]
+    today = dt.date.today()
+    months = []
+    year, month = today.year, today.month
+    for _ in range(6):
+        months.append(dt.date(year, month, 1))
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
     staff = []
     for index, user in enumerate(users):
-        if index % 37 == 5:  # deliberately unmapped, exercises the fallback name
+        if index % 37 == 5:
             continue
-        staff.append(
-            {
-                "user_id": user,
-                "agent_name": f"Agent {index:04d}",
-                "team": teams[index % len(teams)],
-                "department": departments[index % len(departments)],
-                "site": sites[index % len(sites)],
-                "business_area": "Retail",
-            }
-        )
+        for month_date in months:
+            staff.append(
+                {
+                    "user_id": user,
+                    "name": f"Agent {index:04d}",
+                    "login_id": f"login.{index:04d}",
+                    "department": departments[index % len(departments)],
+                    "team_id": f"team-{index % 4}",
+                    "site": sites[index % len(sites)],
+                    "month_date": month_date.isoformat(),
+                }
+            )
     return staff
 
 
@@ -653,7 +675,7 @@ def write_seed(path: Path, fixtures: dict[str, list[dict]]) -> None:
                     },
                     {
                         "id": STAFF_DS,
-                        "tables": [table("STAFF", STAFF_COLUMNS, fixtures["staff"])],
+                        "tables": [table("staff_list", STAFF_COLUMNS, fixtures["staff"])],
                     },
                     {
                         "id": REPORTING_DS,
@@ -907,7 +929,7 @@ def strip_sql_comments(sql: str) -> str:
 
 def read_sql(name: str, strip_comments: bool = True) -> str:
     sql = (SQL_DIR / name).read_text()
-    for placeholder, replacement in REWRITES.items():
+    for placeholder, replacement in REWRITES:
         sql = sql.replace(placeholder, replacement)
     return strip_sql_comments(sql) if strip_comments else sql
 
@@ -1142,6 +1164,15 @@ def run_pass(emulator: Emulator, fixtures: dict, results: Results, mapped: bool)
         )
     )
     results.compare("one contact row per agent per conversation", contact_duplicates, 0)
+    results.compare(
+        "monthly staff_list did not fan out agent-days",
+        int(emulator.scalar(f"SELECT COUNT(*) FROM {mart}")),
+        expected["agent_day_rows"],
+    )
+    results.check(
+        "staff login_id is populated for matched agents",
+        int(emulator.scalar(f"SELECT COUNTIF(staff_matched AND login_id IS NOT NULL) FROM {mart}")) > 0,
+    )
 
     # Sample business questions from the acceptance criteria
     print("  sample acceptance-criteria answers:")

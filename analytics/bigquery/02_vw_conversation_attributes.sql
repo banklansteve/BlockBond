@@ -53,10 +53,10 @@ SELECT
   c.business_area,
   w.wrapup_name AS outcome,
   IF(w.wrapup_name IN ('Resolved', 'Query Answered', 'Sale Completed'), 1, 0) AS is_resolved
-FROM `your_project.your_genesys_dataset.CONVERSATIONS_FACT` AS c
-LEFT JOIN `your_project.your_genesys_dataset.QUEUES` AS q
+FROM `CONVERSATIONS_FACT` AS c
+LEFT JOIN `QUEUES` AS q
   ON q.queue_id = c.queue_id
-LEFT JOIN `your_project.your_genesys_dataset.WRAPUP_CODES` AS w
+LEFT JOIN `WRAPUP_CODES` AS w
   ON w.wrapup_id = c.wrapup_id
 QUALIFY ROW_NUMBER() OVER (
   PARTITION BY c.conversation_id

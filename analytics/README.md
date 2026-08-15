@@ -14,11 +14,22 @@ Reporting backend for Genesys **Agent Assist (knowledge)** and **Checklists**, r
 | 6 | `bigquery/06_qa_checks.sql` | assertions + summary | Run after every build; fails the job on a broken mart. |
 |  | `tests/run_bigquery_tests.py` | local test run | Executes the shipped SQL against a BigQuery emulator. |
 
-Replace these placeholders before the first run:
+Replace this placeholder before the first run:
 
-- `your_project.your_genesys_dataset` - the Genesys warehouse tables
-- `your_project.your_reporting_dataset` - outputs and contract views
-- `your_project.your_staff_dataset` - the staff / hierarchy table
+- `your_project.your_reporting_dataset` - the dataset the mart and views will be written to (not created yet)
+
+The Genesys source tables are referenced by the names on the extracts. Set the scheduled query's **default dataset** to the warehouse dataset that holds them. Staff is fully qualified.
+
+| Table | Dataset | Columns used |
+| --- | --- | --- |
+| `CONVERSATIONS_SEGMENT_FACT` | default (Genesys warehouse) | `CONVERSATION_ID`, `CONVERSATION_START`, `USER_ID`, `PURPOSE`, `MEDIA_TYPE`, `SEGMENT_START`, `SEGMENT_END`, `HANDLE_TIME`, `TALK_TIME`, `HELD_TIME`, `ACW_TIME`, `KNOWLEDGE_BASEIDS`, `TEAM_ID`, `AGENT_ASSISTANT_ID` |
+| `AGENT_CHECKLISTS` | default | `CHECKLIST_ID`, `CHECKLIST_NAME`, `LANGUAGE`, `DATE_MODIFIED`, `LAST_MODIFIED` |
+| `AGENT_CHECKLIST_ITEMS` | default | `CHECKLIST_ID`, `CHECKLIST_ITEM_ID`, `IMPORTANT`, `LAST_MODIFIED` |
+| `AGENT_CHECKLIST_ITEM_FACT` | default | `START_DATE_TIME_KEY`, `CONVERSATION_ID`, `USER_ID`, `CHECKLIST_ID`, `CHECKLIST_ITEM_ID`, `ITEM_NAME`, `STATE_FROM_AGENT`, `STATE_FROM_MODEL`, `IMPORTANT`, `LAST_MODIFIED_IN_ACW`, `DATE_LAST_MODIFIED_BY_AGENT` |
+| `AGENT_CHECKLIST_TRIGGER_FACT` | default | `CONVERSATION_ID`, `SESSION_ID`, `USER_ID`, `CHECKLIST_ID`, `TRIGGER_TYPE`, `TRIGGER_DATE` |
+| `customer_data.staff_list` | `customer_data` | `user_id`, `name`, `login_id`, `department`, `team_id`, `site`, plus the month key (`month_date`) |
+
+`AGENT_CHECKLIST_FACT` was listed in the original brief but was not in the extracts, so launches come from `AGENT_CHECKLIST_TRIGGER_FACT`.
 
 ## Reporting window
 
@@ -41,7 +52,7 @@ One script, one temp table per stage, so each stage is materialised once and reu
 | --- | --- | --- |
 | 0 | - | Declares the window variables |
 | 1 | `dim_checklist` | Latest version per checklist, plus configured item counts |
-| 2 | `dim_staff` | One row per Genesys user: name, team, department, site |
+| 2 | `dim_staff` | `customer_data.staff_list`, one row per user per month |
 | 3 | `agent_contact` | Collapses the sessional segment fact to one agent session per contact |
 | 3b | `contact_date` | Contact date lookup, so AI activity lands on the contact's day |
 | 4 / 4b | `knowledge_event`, `knowledge_by_contact` | Articles presented / clicked, per event and per contact |
@@ -78,8 +89,8 @@ An item counts as ticked when **the agent or the model** marked it `Ticked`. The
 | `AGENT_CHECKLIST_TRIGGER_FACT` | checklist launches | available |
 | `AGENT_CHECKLIST_ITEM_FACT` | ticks, completion, time spent | available |
 | `AGENT_CHECKLISTS` / `AGENT_CHECKLIST_ITEMS` | checklist and item names, configured counts | available |
-| `STAFF` | agent name, team, department, site | expected, column names may need aligning in Block 2 |
-| `AGENT_CHECKLIST_FACT` | checklist presented | **not available** - the trigger fact stands in |
+| `customer_data.staff_list` | agent name, login, department, team_id, site | monthly grain: joined on `user_id` + calendar month |
+| `AGENT_CHECKLIST_FACT` | checklist presented | **not in the extracts** - trigger fact stands in |
 | Agent Assist knowledge events | article name, click, utterance | **not available** - map `vw_agent_assist_article_events` |
 | Queue / call type / journey / outcome | filters and outcome measures | **not available** - map `vw_conversation_attributes` |
 

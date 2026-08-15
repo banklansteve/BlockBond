@@ -69,7 +69,7 @@ SELECT
   event_type,
   IF(UPPER(event_type) IN ('PRESENTED', 'SURFACED', 'SUGGESTED', 'SEARCHRESULT'), 1, 0) AS is_presented,
   IF(UPPER(event_type) IN ('CLICKED', 'OPENED', 'VIEWED', 'COPIED', 'USED', 'DOCUMENTVIEWED'), 1, 0) AS is_clicked
-FROM `your_project.your_genesys_dataset.AGENT_ASSIST_ARTICLE_FACT`
+FROM `AGENT_ASSIST_ARTICLE_FACT`
 WHERE event_ts IS NOT NULL
   AND user_id IS NOT NULL
 */
