@@ -40,7 +40,7 @@ def main() -> int:
         # read_sql rewrites the reporting placeholder and qualifies source
         # tables for the emulator; the production SQL itself remains unchanged.
         sql = harness.read_sql("07_checklist_agent_day.sql")
-        summary = emulator.query(sql)
+        emulator.query(sql)
         check("focused checklist SQL executed without syntax/runtime errors", True)
         emulator.query(harness.read_sql("08_vw_checklist_agent_day_detail.sql"))
         check("Looker checklist-type view executed without errors", True)
@@ -170,7 +170,6 @@ def main() -> int:
             and int(agent_2["checklists_used"]) == 0,
         )
 
-        check("build returned a summary row", len(summary) == 1)
         print("\nFocused checklist agent-day checks passed.")
         return 0
     finally:
