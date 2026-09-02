@@ -28,6 +28,16 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 def main() -> int:
     anchor = dt.date.today() - dt.timedelta(days=20)
     fixtures = harness.build_synthetic_fixtures(anchor)
+    # Simulate the rare case where the team changes during a transaction. The
+    # transaction and agent-day must retain the team at the transaction start.
+    c1_segments = [
+        row
+        for row in fixtures["segments"]
+        if row["CONVERSATION_ID"] == "c1" and row["USER_ID"] == "agent-1"
+    ]
+    c1_segments[0]["TEAM_ID"] = "team-at-transaction-start"
+    for row in c1_segments[1:]:
+        row["TEAM_ID"] = "team-changed-mid-transaction"
     fixtures["staff"] = harness.build_staff(fixtures)
     fixtures["article_events"] = harness.build_article_events(fixtures)
     fixtures["attributes"] = harness.build_attributes(fixtures)
@@ -93,7 +103,8 @@ def main() -> int:
               checklists_fully_completed,
               checklists_partially_completed,
               checklists_not_used,
-              ARRAY_LENGTH(checklists) AS nested_checklist_types
+              ARRAY_LENGTH(checklists) AS nested_checklist_types,
+              team_id
             FROM {mart}
             WHERE user_id = 'agent-1'
               AND reporting_date = DATE '{anchor.isoformat()}'
@@ -118,6 +129,11 @@ def main() -> int:
                 actual == value,
                 f"actual={actual}, expected={value}",
             )
+        check(
+            "team at the start of the transaction is retained",
+            agent_1["team_id"] == "team-at-transaction-start",
+            str(agent_1["team_id"]),
+        )
 
         totals = emulator.query(
             f"""

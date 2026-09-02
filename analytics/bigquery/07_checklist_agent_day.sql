@@ -125,7 +125,8 @@ LEFT JOIN configured_item_counts AS i
 
 -- =============================================================================
 -- BLOCK 2 — Collapse segment rows to one USER_ID + CONVERSATION_ID.
--- MAX avoids inflating repeated session timers; transfers remain agent-specific.
+-- MAX avoids inflating repeated timers. TEAM_ID comes from the first segment,
+-- recording the team the agent belonged to when the transaction started.
 -- =============================================================================
 CREATE TEMP TABLE agent_contact AS
 WITH filtered_agent_segments AS (
@@ -159,7 +160,7 @@ SELECT
   conversation_id,
   ARRAY_AGG(
     team_id IGNORE NULLS
-    ORDER BY segment_end DESC
+    ORDER BY segment_start ASC
     LIMIT 1
   )[SAFE_OFFSET(0)] AS team_id,
   ARRAY_AGG(
@@ -450,16 +451,17 @@ GROUP BY
 -- =============================================================================
 -- BLOCK 8 — Roll contacts and performance to one agent/day.
 -- Classifying usage at contact grain keeps mixed-use days and comparisons valid.
+-- The daily team is the team on the agent's first transaction of that day.
 -- =============================================================================
 CREATE TEMP TABLE conversation_by_agent_day AS
 SELECT
   c.reporting_date,
   c.user_id,
-  -- A raw TEAM_ID cannot be selected after grouping to agent/day. This chooses
-  -- the latest non-null team while team_ids below preserves all teams seen.
+  -- Select the team at the start of the first transaction. team_ids preserves
+  -- any exceptional mid-day team change without creating a second agent-day.
   ARRAY_AGG(
     c.team_id IGNORE NULLS
-    ORDER BY c.contact_end DESC
+    ORDER BY c.contact_start ASC
     LIMIT 1
   )[SAFE_OFFSET(0)] AS team_id,
   ARRAY_AGG(DISTINCT c.team_id IGNORE NULLS ORDER BY c.team_id) AS team_ids,
