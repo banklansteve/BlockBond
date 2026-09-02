@@ -2,6 +2,12 @@
 
 Reporting backend for Genesys **Agent Assist (knowledge)** and **Checklists**, rolled up to **one row per agent per day** and shaped for Looker so adoption, engagement, content usage and the AHT / hold / ACW impact can all be reported from the same mart.
 
+For the checklist-first implementation, use:
+
+- `bigquery/07_checklist_agent_day.sql` — focused, one-agent-per-day checklist mart;
+- `CHECKLIST_PROCESS.md` — end-to-end checklist definitions, flow, cost controls and Looker measures; and
+- `tests/run_checklist_agent_day_tests.py` — executable grain and metric tests.
+
 ## Files, in run order
 
 | Order | File | Object | Notes |
