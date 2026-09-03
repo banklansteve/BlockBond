@@ -2,8 +2,8 @@
 -- REPORT: Genesys Checklist Adoption and Performance
 -- AUTHOR: Banklan Steve
 -- OWNER: Customer Operations Data & Analytics
--- VERSION: 1.0
--- LAST UPDATED: 2026-09-02
+-- VERSION: 1.1
+-- LAST UPDATED: 2026-09-03
 --
 -- PURPOSE
 --   Produce daily agent-level checklist adoption and operational metrics for
@@ -16,12 +16,14 @@
 --   your_project.your_reporting_dataset.rpt_checklist_agent_day
 --
 -- SOURCE TABLES
---   CONVERSATIONS_SEGMENT_FACT, AGENT_CHECKLISTS, AGENT_CHECKLIST_ITEMS,
---   AGENT_CHECKLIST_TRIGGER_FACT and AGENT_CHECKLIST_ITEM_FACT.
+--   CONVERSATIONS_SEGMENT_FACT, AGENT_CHECKLIST_FACT, AGENT_CHECKLISTS,
+--   AGENT_CHECKLIST_ITEMS, AGENT_CHECKLIST_TRIGGER_FACT and
+--   AGENT_CHECKLIST_ITEM_FACT.
 --
 -- DEFINITIONS
---   Trigger fact = checklist presented (AGENT_CHECKLIST_FACT was not supplied).
---   Item fact    = checklist usage and completion.
+--   Checklist fact = checklist presented / evaluated.
+--   Trigger fact   = trigger reason and time only.
+--   Item fact      = checklist usage and item completion.
 --   Item metadata alone does not prove that a checklist was presented.
 --
 -- SETUP
@@ -182,49 +184,95 @@ GROUP BY
 
 
 -- =============================================================================
--- BLOCK 3 — Create one presented checklist instance per agent/contact/session.
--- Retriggers collapse to one presentation; trigger_events retains raw volume.
--- The inner join keeps presentations attributable to a handled contact.
+-- BLOCK 3 — Create one presented checklist instance from AGENT_CHECKLIST_FACT.
+-- This is the authoritative presentation/evaluation source. Trigger fact is
+-- joined only for trigger context and never creates a presentation by itself.
 -- =============================================================================
 CREATE TEMP TABLE checklist_presentation AS
-WITH filtered_triggers AS (
+WITH checklist_fact AS (
   SELECT
     USER_ID AS user_id,
     CONVERSATION_ID AS conversation_id,
     SESSION_ID AS session_id,
     CHECKLIST_ID AS checklist_id,
-    TRIGGER_TYPE AS trigger_type,
-    TRIGGER_DATE AS trigger_date
+    ASSISTANT_ID AS assistant_id,
+    DIRECTION AS direction,
+    LANGUAGE AS language,
+    MEDIA_TYPE AS media_type,
+    NAME AS fact_checklist_name,
+    QUEUE_ID AS queue_id,
+    STATUS AS checklist_status,
+    EVALUATION_START_DATE AS evaluation_start_date,
+    EVALUATION_LAST_MODIFIED_DATE AS evaluation_last_modified_date,
+    EVALUATION_FINALIZED_DATE AS evaluation_finalized_date,
+    EXIT_REACTION AS exit_reaction,
+    LAST_MODIFIED AS last_modified
+  FROM `AGENT_CHECKLIST_FACT`
+  WHERE SAFE_CAST(START_DATE_TIME_KEY AS INT64) >= scan_start_epoch
+    AND SAFE_CAST(START_DATE_TIME_KEY AS INT64) < scan_end_epoch
+    AND USER_ID IS NOT NULL
+    AND CONVERSATION_ID IS NOT NULL
+    AND CHECKLIST_ID IS NOT NULL
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY USER_ID, CONVERSATION_ID, SESSION_ID, CHECKLIST_ID
+    ORDER BY LAST_MODIFIED DESC, EVALUATION_LAST_MODIFIED_DATE DESC
+  ) = 1
+),
+
+trigger_context AS (
+  SELECT
+    USER_ID AS user_id,
+    CONVERSATION_ID AS conversation_id,
+    SESSION_ID AS session_id,
+    CHECKLIST_ID AS checklist_id,
+    COUNT(*) AS trigger_events,
+    MIN(TRIGGER_DATE) AS first_trigger_date,
+    STRING_AGG(
+      DISTINCT COALESCE(TRIGGER_TYPE, '(unknown)')
+      ORDER BY COALESCE(TRIGGER_TYPE, '(unknown)')
+    ) AS trigger_types
   FROM `AGENT_CHECKLIST_TRIGGER_FACT`
   WHERE TRIGGER_DATE >= scan_start_ts
     AND TRIGGER_DATE < scan_end_ts
     AND USER_ID IS NOT NULL
     AND CONVERSATION_ID IS NOT NULL
     AND CHECKLIST_ID IS NOT NULL
+  GROUP BY
+    USER_ID,
+    CONVERSATION_ID,
+    SESSION_ID,
+    CHECKLIST_ID
 )
 
 SELECT
   c.reporting_date,
-  t.user_id,
-  t.conversation_id,
-  t.session_id,
-  t.checklist_id,
-  COUNT(*) AS trigger_events,
-  MIN(t.trigger_date) AS presented_at,
-  STRING_AGG(
-    DISTINCT COALESCE(t.trigger_type, '(unknown)')
-    ORDER BY COALESCE(t.trigger_type, '(unknown)')
-  ) AS trigger_types
-FROM filtered_triggers AS t
+  f.user_id,
+  f.conversation_id,
+  f.session_id,
+  f.checklist_id,
+  f.assistant_id,
+  f.direction,
+  f.language,
+  f.media_type,
+  f.fact_checklist_name,
+  f.queue_id,
+  f.checklist_status,
+  f.evaluation_start_date,
+  f.evaluation_last_modified_date,
+  f.evaluation_finalized_date,
+  f.exit_reaction,
+  COALESCE(t.trigger_events, 0) AS trigger_events,
+  t.first_trigger_date,
+  t.trigger_types
+FROM checklist_fact AS f
 INNER JOIN agent_contact AS c
-  ON c.user_id = t.user_id
-  AND c.conversation_id = t.conversation_id
-GROUP BY
-  c.reporting_date,
-  t.user_id,
-  t.conversation_id,
-  t.session_id,
-  t.checklist_id;
+  ON c.user_id = f.user_id
+  AND c.conversation_id = f.conversation_id
+LEFT JOIN trigger_context AS t
+  ON t.user_id = f.user_id
+  AND t.conversation_id = f.conversation_id
+  AND t.session_id = f.session_id
+  AND t.checklist_id = f.checklist_id;
 
 
 -- =============================================================================
@@ -278,11 +326,23 @@ SELECT
   p.checklist_id,
   COALESCE(
     m.checklist_name,
+    p.fact_checklist_name,
     CONCAT('(unknown checklist ', p.checklist_id, ')')
   ) AS checklist_name,
   p.trigger_events,
   p.trigger_types,
-  p.presented_at,
+  p.first_trigger_date,
+  p.assistant_id,
+  p.direction,
+  p.language,
+  p.media_type,
+  p.queue_id,
+  p.checklist_status,
+  p.evaluation_start_date,
+  p.evaluation_last_modified_date,
+  p.evaluation_finalized_date,
+  p.exit_reaction,
+  p.evaluation_finalized_date IS NOT NULL AS fact_finalized,
   COALESCE(m.configured_items, 0) AS configured_items,
   COALESCE(m.configured_important_items, 0) AS configured_important_items,
   COALESCE(m.configured_automated_items, 0) AS configured_automated_items,
@@ -323,9 +383,20 @@ GROUP BY
   p.session_id,
   p.checklist_id,
   m.checklist_name,
+  p.fact_checklist_name,
   p.trigger_events,
   p.trigger_types,
-  p.presented_at,
+  p.first_trigger_date,
+  p.assistant_id,
+  p.direction,
+  p.language,
+  p.media_type,
+  p.queue_id,
+  p.checklist_status,
+  p.evaluation_start_date,
+  p.evaluation_last_modified_date,
+  p.evaluation_finalized_date,
+  p.exit_reaction,
   m.configured_items,
   m.configured_important_items,
   m.configured_automated_items;
@@ -387,6 +458,7 @@ WITH checklist_type_day AS (
     COUNTIF(completion_status = 'fully_completed') AS fully_completed,
     COUNTIF(completion_status = 'partially_completed') AS partially_completed,
     COUNTIF(completion_status = 'not_used') AS not_used,
+  COUNTIF(fact_finalized) AS fact_finalized,
     SUM(items_logged) AS items_logged,
     SUM(items_ticked_any) AS items_ticked_any,
     SUM(items_ticked_by_agent) AS items_ticked_by_agent,
@@ -413,6 +485,7 @@ SELECT
   SUM(fully_completed) AS checklists_fully_completed,
   SUM(partially_completed) AS checklists_partially_completed,
   SUM(not_used) AS checklists_not_used,
+  SUM(fact_finalized) AS checklists_fact_finalized,
   SUM(items_logged) AS checklist_items_logged,
   SUM(items_ticked_any) AS checklist_items_ticked_any,
   SUM(items_ticked_by_agent) AS checklist_items_ticked_by_agent,
@@ -434,6 +507,7 @@ SELECT
       fully_completed,
       partially_completed,
       not_used,
+      fact_finalized,
       items_logged,
       items_ticked_any,
       items_ticked_by_agent,
@@ -568,6 +642,7 @@ SELECT
   COALESCE(k.checklists_partially_completed, 0)
     AS checklists_partially_completed,
   COALESCE(k.checklists_not_used, 0) AS checklists_not_used,
+  COALESCE(k.checklists_fact_finalized, 0) AS checklists_fact_finalized,
   COALESCE(k.distinct_checklist_types_presented, 0)
     AS distinct_checklist_types_presented,
   COALESCE(k.checklist_items_logged, 0) AS checklist_items_logged,

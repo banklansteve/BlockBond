@@ -224,6 +224,29 @@ TRIGGER_FACT_COLUMNS = [
     ("TRIGGER_DATE", "TIMESTAMP"),
 ]
 
+CHECKLIST_FACT_COLUMNS = [
+    ("START_DATE_TIME_KEY", "STRING"),
+    ("CONVERSATION_ID", "STRING"),
+    ("SESSION_ID", "STRING"),
+    ("USER_ID", "STRING"),
+    ("ASSISTANT_ID", "STRING"),
+    ("CHECKLIST_ID", "STRING"),
+    ("DIRECTION", "STRING"),
+    ("EVALUATION_START_DATE", "TIMESTAMP"),
+    ("EVALUATION_LAST_MODIFIED_DATE", "TIMESTAMP"),
+    ("EVALUATION_FINALIZED_DATE", "TIMESTAMP"),
+    ("EXIT_REACTION", "STRING"),
+    ("LANGUAGE", "STRING"),
+    ("MEDIA_TYPE", "STRING"),
+    ("NAME", "STRING"),
+    ("QUEUE_ID", "STRING"),
+    ("STATUS", "STRING"),
+    ("CREATE_AUDIT_KEY", "STRING"),
+    ("UPDATE_AUDIT_KEY", "STRING"),
+    ("TRACKING_HASH", "STRING"),
+    ("LAST_MODIFIED", "TIMESTAMP"),
+]
+
 STAFF_COLUMNS = [
     ("user_id", "STRING"),
     ("name", "STRING"),
@@ -674,6 +697,7 @@ def write_seed(path: Path, fixtures: dict[str, list[dict]]) -> None:
                             table("AGENT_CHECKLIST_ITEMS", CHECKLIST_ITEM_COLUMNS, fixtures["checklist_items"]),
                             table("AGENT_CHECKLIST_ITEM_FACT", ITEM_FACT_COLUMNS, fixtures["item_fact"]),
                             table("AGENT_CHECKLIST_TRIGGER_FACT", TRIGGER_FACT_COLUMNS, fixtures["trigger_fact"]),
+                            table("AGENT_CHECKLIST_FACT", CHECKLIST_FACT_COLUMNS, fixtures.get("checklist_fact", [])),
                         ],
                     },
                     {

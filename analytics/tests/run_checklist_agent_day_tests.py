@@ -38,6 +38,51 @@ def main() -> int:
     c1_segments[0]["TEAM_ID"] = "team-at-transaction-start"
     for row in c1_segments[1:]:
         row["TEAM_ID"] = "team-changed-mid-transaction"
+    # AGENT_CHECKLIST_FACT is now the presentation spine. Build one fact row
+    # per trigger instance, deliberately excluding c5, which has item activity
+    # but no presentation fact.
+    checklist_names = {
+        "cl-open": "Loyalty - Call Opening",
+        "cl-claims": "HH Claims FNOL",
+        "cl-orphan": "Unknown checklist",
+    }
+    seen_instances = set()
+    checklist_fact = []
+    for trigger in fixtures["trigger_fact"]:
+        key = (
+            trigger["USER_ID"],
+            trigger["CONVERSATION_ID"],
+            trigger["SESSION_ID"],
+            trigger["CHECKLIST_ID"],
+        )
+        if key in seen_instances:
+            continue
+        seen_instances.add(key)
+        checklist_fact.append(
+            {
+                "START_DATE_TIME_KEY": trigger["START_DATE_TIME_KEY"],
+                "CONVERSATION_ID": trigger["CONVERSATION_ID"],
+                "SESSION_ID": trigger["SESSION_ID"],
+                "USER_ID": trigger["USER_ID"],
+                "ASSISTANT_ID": "assistant-1",
+                "CHECKLIST_ID": trigger["CHECKLIST_ID"],
+                "DIRECTION": "Inbound",
+                "EVALUATION_START_DATE": trigger["TRIGGER_DATE"],
+                "EVALUATION_LAST_MODIFIED_DATE": trigger["TRIGGER_DATE"],
+                "EVALUATION_FINALIZED_DATE": None,
+                "EXIT_REACTION": None,
+                "LANGUAGE": "en-gb",
+                "MEDIA_TYPE": "voice",
+                "NAME": checklist_names[trigger["CHECKLIST_ID"]],
+                "QUEUE_ID": "queue-1",
+                "STATUS": "Active",
+                "CREATE_AUDIT_KEY": "1",
+                "UPDATE_AUDIT_KEY": "0",
+                "TRACKING_HASH": f"hash-{trigger['CONVERSATION_ID']}",
+                "LAST_MODIFIED": trigger["TRIGGER_DATE"],
+            }
+        )
+    fixtures["checklist_fact"] = checklist_fact
     fixtures["staff"] = harness.build_staff(fixtures)
     fixtures["article_events"] = harness.build_article_events(fixtures)
     fixtures["attributes"] = harness.build_attributes(fixtures)
@@ -181,7 +226,7 @@ def main() -> int:
             """
         )[0]
         check(
-            "item activity without a trigger does not invent a presentation",
+            "item activity without a checklist fact does not invent a presentation",
             int(agent_2["checklists_presented"]) == 1
             and int(agent_2["checklists_used"]) == 0,
         )

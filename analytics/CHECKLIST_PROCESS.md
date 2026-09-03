@@ -24,9 +24,12 @@ CONVERSATIONS_SEGMENT_FACT
                            │
                            ├───────────────────────────────┐
                            │                               │
-AGENT_CHECKLIST_TRIGGER_FACT                              performance
+AGENT_CHECKLIST_FACT                                      performance
         │                                                  totals
         └─ deduplicate presentation instances              │
+                           │                               │
+AGENT_CHECKLIST_TRIGGER_FACT
+        └─ trigger timing and trigger type context
                            │                               │
 AGENT_CHECKLIST_ITEM_FACT │                               │
         └─ latest state per checklist item                 │
@@ -51,7 +54,7 @@ AGENT_CHECKLISTS + AGENT_CHECKLIST_ITEMS                  │
 | Metric | Definition |
 | --- | --- |
 | Distinct conversations handled | Distinct `CONVERSATION_ID` for a `USER_ID` and day where `PURPOSE = 'agent'` |
-| Checklist presented | One distinct `USER_ID + CONVERSATION_ID + SESSION_ID + CHECKLIST_ID` in `AGENT_CHECKLIST_TRIGGER_FACT` |
+| Checklist presented | One distinct `USER_ID + CONVERSATION_ID + SESSION_ID + CHECKLIST_ID` in `AGENT_CHECKLIST_FACT` |
 | Checklist used | A presented checklist with at least one item ticked by the agent or model |
 | Used by agent | At least one `STATE_FROM_AGENT = 'Ticked'` |
 | Used by model | At least one `STATE_FROM_MODEL = 'Ticked'` |
@@ -64,8 +67,9 @@ checklist, it contributes to both measures and to `checklists_used_by_both`.
 Exclusive agent-only and model-only measures are also included.
 
 `AGENT_CHECKLIST_ITEMS` contains configured item metadata; it does **not**
-prove presentation. `AGENT_CHECKLIST_TRIGGER_FACT` is currently the
-presentation proxy because the `AGENT_CHECKLIST_FACT` extract was not supplied.
+prove presentation. `AGENT_CHECKLIST_FACT` is the presentation spine.
+`AGENT_CHECKLIST_TRIGGER_FACT` adds trigger type and timing only, and cannot
+create a presented checklist by itself.
 
 ## Conversation deduplication
 
@@ -102,8 +106,8 @@ rows cannot multiply presentation counts.
 
 1. The default window is the first day of the month three months back through
    yesterday.
-2. Timestamp predicates are applied directly to `CONVERSATION_START` and
-   `TRIGGER_DATE` for partition pruning.
+2. Timestamp/epoch predicates are applied directly to `CONVERSATION_START`,
+   `START_DATE_TIME_KEY` and `TRIGGER_DATE` for partition pruning.
 3. Item facts are restricted with the epoch key before aggregation.
 4. Versioned dimensions and item facts are deduplicated before joining.
 5. Each large fact is reduced to contact/checklist grain before it meets another
@@ -183,5 +187,5 @@ The SQL fails if:
 
 The dedicated test also verifies repeated conversation segments do not
 multiply contacts/timers, model and agent ticks are counted independently,
-item activity without a trigger does not invent a presentation, and the nested
+item activity without a checklist fact does not invent a presentation, and the nested
 array reconciles to headline metrics.
