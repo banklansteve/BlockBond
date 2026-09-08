@@ -210,10 +210,10 @@ SELECT
 FROM checklist_presentation p
 LEFT JOIN checklist_metadata m USING (checklist_id)
 LEFT JOIN latest_checklist_item_state s
-  ON s.conversation_id = p.conversation_id
-  AND s.session_id = p.session_id
-  AND s.user_id = p.user_id
-  AND s.checklist_id = p.checklist_id
+  ON s.conversation_id IS NOT DISTINCT FROM p.conversation_id
+  AND s.session_id IS NOT DISTINCT FROM p.session_id
+  AND s.user_id IS NOT DISTINCT FROM p.user_id
+  AND s.checklist_id IS NOT DISTINCT FROM p.checklist_id
 GROUP BY
   p.checklist_instance_id,
   p.reporting_date,
