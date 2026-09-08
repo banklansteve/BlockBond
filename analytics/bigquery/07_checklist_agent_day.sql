@@ -359,27 +359,9 @@ SELECT
   COALESCE(k.items_ticked_by_model, 0) AS items_ticked_by_model,
   COALESCE(k.checklists_used, 0) > 0 AS checklist_used_flag,
   COALESCE(k.checklists_presented, 0) > 0 AS checklist_presented_flag,
-  COALESCE(k.checklists, CAST([], AS ARRAY<
-    STRUCT<
-      checklist_instance_id STRING,
-      conversation_id STRING,
-      session_id STRING,
-      checklist_id STRING,
-      checklist_name STRING,
-      configured_items INT64,
-      items_logged INT64,
-      items_ticked_by_any INT64,
-      items_ticked_by_agent INT64,
-      items_ticked_by_model INT64,
-      used BOOL,
-      used_by_agent BOOL,
-      used_by_model BOOL,
-      checklist_usage_status STRING,
-      fact_finalized BOOL,
-      evaluation_start_date TIMESTAMP,
-      evaluation_last_modified_date TIMESTAMP
-    >
-  >>)) AS checklists
+  -- An untyped empty array adopts the precise ARRAY_AGG struct definition.
+  -- Do not CAST this fallback: a field-name/type mismatch causes a COALESCE error.
+  IFNULL(k.checklists, []) AS checklists
 FROM conversation_by_agent_day c
 FULL OUTER JOIN checklist_by_agent_day k
   ON k.reporting_date = c.reporting_date
